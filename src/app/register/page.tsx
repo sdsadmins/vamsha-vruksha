@@ -13,15 +13,16 @@ const GOTRAS = ["Kashyap", "Bharadwaja", "Vasishtha", "Atreya", "Kaundinya", "Vi
 const USERNAME_RE = /^[a-z0-9._]{3,30}$/;
 
 type UsernameCheck = { userName: string; available: boolean; suggestions: string[] };
-type SendOtpResponse = { destination: string; resendAfterSeconds: number };
+/** POST /api/user/register/send-otp — the SMS goes out via 2Factor. `sessionId`
+ *  is a signed ticket bound to this phone; it must come back on /register. */
+type SendOtpResponse = { success: true; message: string; sessionId: string };
 
-/** GET /api/settings/signup — elders decide whether a new member proves their
- *  email, their phone, or both. The form is built from this, not assumed. */
-type SignupPolicy = {
-  signupVerification: "email" | "phone" | "both";
-  requiresEmail: boolean;
-  requiresPhone: boolean;
-};
+const RESEND_COOLDOWN_SECONDS = 30;
+const MARITAL_STATUSES = [
+  { value: "unmarried", label: "Unmarried" },
+  { value: "married", label: "Married" },
+  { value: "divorced", label: "Divorced" },
+] as const;
 type RegisterResponse = {
   success: true;
   user: VVUser;
@@ -51,30 +52,18 @@ export default function RegisterPage() {
   const [native, setNative]     = useState("");
   const [gender, setGender]     = useState<"M" | "F">("M");
   const [otp, setOtp]           = useState("");
-  const [email, setEmail]       = useState("");
-  const [emailOtp, setEmailOtp] = useState("");
+  const [maritalStatus, setMaritalStatus] =
+    useState<(typeof MARITAL_STATUSES)[number]["value"]>("unmarried");
+  const [sessionId, setSessionId] = useState("");
   const [error, setError]       = useState("");
   const [loading, setLoading]   = useState(false);
-  const [maskedTo, setMaskedTo] = useState("");
-  const [maskedEmail, setMaskedEmail] = useState("");
   const [resendIn, setResendIn] = useState(0);
-  // Until the policy loads we know neither which fields to show nor which
-  // codes to request, so the form waits rather than guessing.
-  const [policy, setPolicy] = useState<SignupPolicy | null>(null);
 
   // Username availability, checked as they type.
   const [checking, setChecking]       = useState(false);
   const [available, setAvailable]     = useState<boolean | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const touchedUserName = useRef(false);
-
-  useEffect(() => {
-    apiGet<SignupPolicy>("/api/settings/signup", { anonymous: true })
-      .then(setPolicy)
-      // Falling back to phone-only matches how the server behaved before the
-      // policy existed, and a wrong guess is caught by the server anyway.
-      .catch(() => setPolicy({ signupVerification: "phone", requiresEmail: false, requiresPhone: true }));
-  }, []);
 
   useEffect(() => {
     if (resendIn <= 0) return;
@@ -125,16 +114,23 @@ export default function RegisterPage() {
   };
 
   const sendOtp = async () => {
-    if (!policy) return;
     setLoading(true);
     setError("");
     try {
-      // This backend creates the account without an OTP step (no /api/otp/send),
-      // so advance straight to the confirmation screen.
-      if (policy.requiresEmail) setMaskedEmail(email);
-      if (policy.requiresPhone) setMaskedTo(phone);
-      setResendIn(0);
+      // The server rejects an already-registered number here, before any SMS
+      // is sent or billed.
+      const data = await apiPost<SendOtpResponse>(
+        "/api/user/register/send-otp",
+        { phone },
+        { anonymous: true },
+      );
+      if (!data?.sessionId) throw new Error("Could not send OTP. Please try again.");
+      setSessionId(data.sessionId);
+      setOtp("");
+      setResendIn(RESEND_COOLDOWN_SECONDS);
       setStep("otp");
+    } catch (err) {
+      setError(errorMessage(err, "Could not send OTP. Please try again."));
     } finally {
       setLoading(false);
     }
@@ -148,18 +144,11 @@ export default function RegisterPage() {
     }
     if (available === false) { setError("That username is taken — pick another"); return; }
     if (phone.length !== 10) { setError("Please enter a valid 10-digit phone number"); return; }
-    if (policy?.requiresEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      setError("Please enter a valid email address");
-      return;
-    }
     setError("");
     void sendOtp();
   };
 
-  /** Every code the policy asked for must be filled before we submit. */
-  const codesReady =
-    (!policy?.requiresPhone || otp.length >= 4) &&
-    (!policy?.requiresEmail || emailOtp.length >= 4);
+  const codesReady = otp.length >= 4 && !!sessionId;
 
   const handleVerify = async () => {
     if (!codesReady) return;
@@ -175,10 +164,9 @@ export default function RegisterPage() {
           gotra,
           native: native.trim() || undefined,
           gender,
-          // Only what the policy asked for — sending a code the server did not
-          // request would just be noise it ignores.
-          ...(policy?.requiresPhone ? { otp } : {}),
-          ...(policy?.requiresEmail ? { email, emailOtp } : {}),
+          maritalStatus,
+          otp,
+          sessionId,
         },
         { anonymous: true },
       );
@@ -328,26 +316,25 @@ export default function RegisterPage() {
                       onBlur={e => e.target.style.borderColor = "#DFC5A0"}
                     />
                     <p className="text-xs text-gray-400 mt-1">
-                      {policy?.requiresPhone
-                        ? "We'll text a code to confirm it's yours."
-                        : "Used to reach you and to link relatives' family trees."}
+                      We&apos;ll text a code to confirm it&apos;s yours.
                     </p>
                   </div>
 
-                  {/* Email — shown only when elders require email verification. */}
-                  {policy?.requiresEmail && (
-                    <div>
-                      <label className="block text-sm font-semibold mb-1.5" style={{ color: "#1B4332" }}>Email</label>
-                      <input type="email" inputMode="email" placeholder="you@example.com" value={email}
-                        onChange={e => { setEmail(e.target.value.trim()); setError(""); }}
-                        className="w-full px-4 py-3 text-sm border rounded-xl outline-none bg-white"
-                        style={{ borderColor: "#DFC5A0" }}
-                        onFocus={e => e.target.style.borderColor = "#1B4332"}
-                        onBlur={e => e.target.style.borderColor = "#DFC5A0"}
-                      />
-                      <p className="text-xs text-gray-400 mt-1">We&apos;ll email a code to confirm it&apos;s yours.</p>
+                  {/* Marital status */}
+                  <div>
+                    <label className="block text-sm font-semibold mb-1.5" style={{ color: "#1B4332" }}>Marital Status</label>
+                    <div className="flex gap-3">
+                      {MARITAL_STATUSES.map(m => (
+                        <button key={m.value} onClick={() => setMaritalStatus(m.value)} type="button"
+                          className="flex-1 py-2.5 rounded-xl text-sm font-semibold border transition-all"
+                          style={maritalStatus === m.value
+                            ? { background: "#1B4332", color: "white", borderColor: "#1B4332" }
+                            : { borderColor: "#DFC5A0", color: "#374151" }}>
+                          {m.label}
+                        </button>
+                      ))}
                     </div>
-                  )}
+                  </div>
 
                   {/* Gender */}
                   <div>
@@ -394,7 +381,7 @@ export default function RegisterPage() {
 
                   {error && <p className="text-red-500 text-sm">{error}</p>}
 
-                  <button onClick={handleNext} disabled={loading || !policy}
+                  <button onClick={handleNext} disabled={loading}
                     className="w-full py-3.5 rounded-xl font-semibold text-white flex items-center justify-center gap-2 transition-all hover:-translate-y-0.5 disabled:opacity-60"
                     style={{ background: "linear-gradient(135deg, #1B4332, #2D6A4F)", boxShadow: "0 4px 16px rgba(27,67,50,0.3)" }}>
                     {loading
@@ -416,32 +403,9 @@ export default function RegisterPage() {
                   Verify your number
                 </h1>
                 <p className="text-gray-500 mb-6 text-sm">
-                  {policy?.requiresEmail && policy?.requiresPhone
-                    ? "Enter both codes to finish."
-                    : `Code sent to ${policy?.requiresEmail ? (maskedEmail || email) : (maskedTo || `+91 ${phone}`)}`}
+                  Code sent to +91 {phone}
                 </p>
                 <div className="space-y-4 mt-4">
-                  {policy?.requiresEmail && (
-                    <div>
-                      <label className="block text-xs font-semibold mb-1.5 text-gray-500">
-                        Emailed to {maskedEmail || email}
-                      </label>
-                      <input type="text" inputMode="numeric" maxLength={6} placeholder="- - - - - -" value={emailOtp}
-                        onChange={e => { setEmailOtp(e.target.value.replace(/\D/g, "").slice(0, 6)); setError(""); }}
-                        className="w-full px-6 py-4 text-center text-3xl font-bold border rounded-xl outline-none bg-white"
-                        style={{ borderColor: "#DFC5A0", color: "#1B4332", letterSpacing: "0.3em" }}
-                        onKeyDown={e => e.key === "Enter" && handleVerify()}
-                        autoFocus
-                      />
-                    </div>
-                  )}
-                  {policy?.requiresPhone && (
-                    <div>
-                      {policy?.requiresEmail && (
-                        <label className="block text-xs font-semibold mb-1.5 text-gray-500">
-                          Texted to {maskedTo || `+91 ${phone}`}
-                        </label>
-                      )}
                   <input type="text" inputMode="numeric" maxLength={6} placeholder="- - - - - -" value={otp}
                     onChange={e => { setOtp(e.target.value.replace(/\D/g, "").slice(0, 6)); setError(""); }}
                     className="w-full px-6 py-4 text-center text-3xl font-bold border rounded-xl outline-none bg-white"
@@ -449,10 +413,8 @@ export default function RegisterPage() {
                     onFocus={e => e.target.style.borderColor = "#1B4332"}
                     onBlur={e => e.target.style.borderColor = "#DFC5A0"}
                     onKeyDown={e => e.key === "Enter" && handleVerify()}
-                    autoFocus={!policy?.requiresEmail}
+                    autoFocus
                   />
-                    </div>
-                  )}
                   {error && <p className="text-red-500 text-sm">{error}</p>}
                   <button onClick={handleVerify} disabled={loading || !codesReady}
                     className="w-full py-3.5 rounded-xl font-semibold text-white flex items-center justify-center gap-2 transition-all disabled:opacity-60"
